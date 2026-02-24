@@ -55,35 +55,11 @@ st.markdown("""
 st.markdown("<div class='main-title'>📈 국내 주식 PER/PBR 밴드 분석</div>", unsafe_allow_html=True)
 st.markdown("<div class='sub-title'>종목의 실시간 가격 정보 및 밴드 분석</div>", unsafe_allow_html=True)
 
-# 종목 코드/이름 매핑 캐시
-@st.cache_data
-def get_ticker_dict():
-    """전체 종목의 코드와 이름을 매핑하여 반환"""
-    try:
-        codes = stock.get_market_ticker_list()
-        ticker_dict = {}
-        for code in codes:
-            name = stock.get_market_ticker_name(code)
-            ticker_dict[name] = code
-        return ticker_dict
-    except Exception as e:
-        st.error(f"종목 정보를 로드하는 데 실패했습니다: {e}")
-        return {}
-
 # 사이드바 설정
 st.sidebar.header("설정")
-ticker_dict = get_ticker_dict()
 
-selected_name = st.sidebar.text_input("종목명 입력", value="삼성전자")
-
-if ticker_dict and selected_name in ticker_dict:
-    ticker = ticker_dict[selected_name]
-elif ticker_dict:
-    st.warning(f"'{selected_name}' 종목을 찾을 수 없습니다. 정확한 종목명을 입력해주세요.")
-    ticker = None
-else:
-    st.error("종목 정보를 불러올 수 없습니다. 다시 시도해주세요.")
-    ticker = None
+ticker = st.sidebar.text_input("종목 코드 입력 (예: 005930)", value="005930")
+selected_name = ticker
 
 # 날짜 설정
 today = datetime.now().date()
@@ -103,8 +79,8 @@ start_date_input = st.sidebar.date_input(
 
 # 데이터 로드 버튼
 if st.sidebar.button("데이터 불러오기"):
-    if ticker is None:
-        st.error("유효한 종목명을 입력해주세요.")
+    if not ticker:
+        st.error("유효한 종목 코드를 입력해주세요.")
     else:
         try:
             # 1. 날짜 설정
@@ -461,4 +437,4 @@ if st.sidebar.button("데이터 불러오기"):
         except Exception as e:
             st.error(f"데이터를 가져오는데 실패했습니다. 종목명을 확인해주세요. 에러: {e}")
 else:
-    st.info("왼쪽 사이드바에서 종목명을 입력하고 버튼을 눌러주세요.")
+    st.info("왼쪽 사이드바에서 종목을 선택하고 '데이터 불러오기' 버튼을 눌러주세요.")
