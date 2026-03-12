@@ -55,6 +55,31 @@ st.markdown("""
 st.markdown("<div class='main-title'>📈 국내 주식 PER/PBR 밴드 분석</div>", unsafe_allow_html=True)
 st.markdown("<div class='sub-title'>종목의 실시간 가격 정보 및 밴드 분석</div>", unsafe_allow_html=True)
 
+# --- 데이터 로딩 함수 (캐싱 및 안정성 강화) ---
+
+@st.cache_data(ttl=600) # 10분 캐시
+def fetch_latest_price(ticker, date_str):
+    """지정한 날짜의 최신 주가 정보를 API로 조회하고 캐싱합니다."""
+    return stock.get_market_ohlcv(date_str, date_str, ticker)
+
+# 종목명 조회 캐싱
+@st.cache_data(ttl=3600)
+def get_ticker_name(ticker):
+    try:
+        return stock.get_market_ticker_name(ticker)
+    except Exception:
+        return ticker
+
+def load_csv_robustly(file_uploader):
+    """업로드된 CSV 파일을 UTF-8 또는 CP949로 읽어옵니다."""
+    if file_uploader is None:
+        return None
+    try:
+        return pd.read_csv(file_uploader, index_col=0, parse_dates=True, encoding='utf-8')
+    except UnicodeDecodeError:
+        file_uploader.seek(0)
+        return pd.read_csv(file_uploader, index_col=0, parse_dates=True, encoding='cp949')
+
 # 사이드바 설정
 st.sidebar.header("설정")
 
@@ -76,8 +101,8 @@ start_date_input = st.sidebar.date_input(
     max_value=end_date_input
 )
 
-# 펀더멘탈 데이터 CSV 파일 설정
-fund_csv_file = st.sidebar.file_uploader("펀더멘탈 데이터 CSV 파일 업로드", type=['csv'])
+# 펀더멘탈/시세 데이터 CSV 파일 설정
+fund_csv_file = st.sidebar.file_uploader("데이터(펀더멘탈/시세) CSV 파일 업로드", type=['csv'])
 
 # 데이터 로드 버튼
 if st.sidebar.button("데이터 불러오기"):
@@ -89,15 +114,8 @@ if st.sidebar.button("데이터 불러오기"):
             end_date = end_date_input.strftime("%Y%m%d")
             start_date = start_date_input.strftime("%Y%m%d")
 
-            # 종목명 조회
-            try:
-                name = stock.get_market_ticker_name(ticker)
-            except:
-                name = ticker
-
             # 선택된 종목명과 코드로 제목 표시
-            st.markdown(f"### {name} ({ticker})")
-
+            st.markdown(f"### {get_ticker_name(ticker)} ({ticker})")
             st.markdown("---")
 
             # 2. 데이터 가져오기
@@ -108,40 +126,39 @@ if st.sidebar.button("데이터 불러오기"):
             available_cols = []
 
             with st.spinner('데이터를 가져오는 중입니다...'):
-                df_price = stock.get_market_ohlcv(start_date, end_date, ticker)
+                # [변경] 최근 주가 정보는 API로 실시간 조회 (종료 날짜 기준 1일)
+                df_latest = fetch_latest_price(ticker, end_date)
 
-                if df_price is None or df_price.empty:
-                    st.error("주가 데이터를 조회할 수 없습니다. 종목 코드나 기간을 확인해주세요.")
-                    st.stop()
-
-                # pykrx 데이터에 등락률이 없는 경우 계산
-                if '등락률' not in df_price.columns:
-                    df_price['등락률'] = df_price['종가'].pct_change() * 100
-                
-                # 펀더멘탈 데이터 가져오기 (CSV 우선, 없으면 pykrx)
-                df_fund = None
+                # [개선] 펀더멘탈 데이터 CSV 파일 한 번만 읽기
+                df_fund_5y = None
                 if fund_csv_file is not None:
                     try:
-                        df_fund = pd.read_csv(fund_csv_file, index_col=0, parse_dates=True, encoding='cp949')
-                        df_fund = df_fund.sort_index()
-                        df_fund = df_fund.loc[pd.to_datetime(start_date):pd.to_datetime(end_date)]
+                        df_fund_5y = load_csv_robustly(fund_csv_file)
+                        df_fund_5y = df_fund_5y.sort_index()
                     except Exception as e:
-                        st.error(f"펀더멘탈 CSV 파일 처리 중 오류 발생: {e}")
-                        st.info("파일 인코딩('cp949'), 날짜 인덱스, 컬럼 형식을 확인해주세요.")
-                else: # 파일이 업로드되지 않은 경우 pykrx로 조회
-                    try:
-                        df_fund = stock.get_market_fundamental(start_date, end_date, ticker)
-                        # pykrx로 가져온 데이터는 컬럼명을 변경해야 함
-                        if df_fund is not None and not df_fund.empty:
-                            df_fund = df_fund.rename(columns={'DIV': '배당수익률', 'DPS': '주당배당금'})
-                    except Exception as e:
-                        st.warning(f"pykrx로 펀더멘탈 데이터 조회 중 오류 발생: {e}")
+                        st.error(f"CSV 파일 처리 중 오류 발생: {e}")
+                        st.info("파일의 인코딩(utf-8, cp949) 또는 형식을 확인해주세요.")
+                else:
+                    st.error("분석을 위한 데이터 CSV 파일을 업로드해주세요.")
+                    st.stop()
+                
+                # [변경] 펀더멘탈 데이터에서 시세 데이터(종가) 추출
+                df_price_5y = df_fund_5y.copy()
+                if '등락률' not in df_price_5y.columns and '종가' in df_price_5y.columns:
+                    df_price_5y['등락률'] = df_price_5y['종가'].pct_change() * 100
+
+                # [개선] 사용자 선택 기간에 맞춰 데이터 슬라이싱
+                df_price = df_price_5y.loc[pd.to_datetime(start_date):pd.to_datetime(end_date)]
+                df_fund = df_fund_5y.loc[pd.to_datetime(start_date):pd.to_datetime(end_date)]
+
+                if df_fund is None:
+                    st.info("펀더멘탈 분석을 하려면 CSV 파일을 업로드해주세요.")
                 
                 # 펀더멘탈 데이터 후처리
                 if df_fund is not None and not df_fund.empty:
                     # EPS가 0인 경우 결측치(NaN)로 처리
                     if 'EPS' in df_fund.columns:
-                        df_fund['EPS'].replace(0, np.nan, inplace=True)
+                        df_fund['EPS'] = df_fund['EPS'].replace(0, np.nan)
 
                     required_cols = ['EPS', 'BPS', 'PER', 'PBR', '배당수익률', '주당배당금']
                     available_cols = [col for col in required_cols if col in df_fund.columns]
@@ -149,8 +166,12 @@ if st.sidebar.button("데이터 불러오기"):
                     if available_cols:
                         has_fundamental_data = True
                         df = pd.concat([df_price['종가'], df_fund[available_cols]], axis=1).dropna()
+                        # [안정성] 데이터 병합 후 비어있는지 확인
+                        if df.empty:
+                            st.warning("선택한 기간에 유효한 데이터가 없습니다 (결측치 제거 후). 펀더멘탈 정보가 표시되지 않을 수 있습니다.")
+                            has_fundamental_data = False # 데이터가 없으므로 False로 전환
                     elif fund_csv_file is not None: # CSV 파일이 있는데 컬럼이 없는 경우에만 경고
-                        st.warning(f"업로드된 CSV 파일에 필요한 펀더멘탈 컬럼이 없습니다. ({required_cols})")
+                        st.warning(f"업로드된 CSV 파일에 펀더멘탈 컬럼이 부족합니다. ({required_cols})")
                         st.info(f"파일에 있는 컬럼: {list(df_fund.columns)}")
 
             if not has_fundamental_data:
@@ -162,7 +183,13 @@ if st.sidebar.button("데이터 불러오기"):
             
             # OHLCV 마지막 정보
             st.markdown("#### 📌 최근 주가 정보")
-            last_price_data = df_price.iloc[-1]
+            
+            # [변경] API로 가져온 최신 데이터 사용 (데이터가 없으면 CSV의 마지막 데이터 사용)
+            if df_latest is not None and not df_latest.empty:
+                last_price_data = df_latest.iloc[-1]
+            else:
+                st.warning("선택한 종료 날짜의 실시간 주가 정보를 가져올 수 없어(휴장일 등) CSV 데이터를 표시합니다.")
+                last_price_data = df_price.iloc[-1]
             
             # 등락률 계산
             closing_price = last_price_data['종가']
@@ -187,7 +214,10 @@ if st.sidebar.button("데이터 불러오기"):
             with col1:
                 st.metric("거래량", f"{int(last_price_data['거래량']):,} 주")
             with col2:
-                trading_value = int(last_price_data['거래량']) * int(closing_price)
+                if '거래대금' in last_price_data:
+                    trading_value = int(last_price_data['거래대금'])
+                else:
+                    trading_value = int(last_price_data['거래량']) * int(closing_price)
                 st.metric("거래대금", f"₩{trading_value:,}")
 
             # OHLCV 데이터 정보 expander
@@ -206,7 +236,12 @@ if st.sidebar.button("데이터 불러오기"):
                 # 펀더멘탈 데이터 정보
                 st.markdown("#### 📊 펀더멘탈 정보")
                 
-                last_data = df.iloc[-1]
+                # [안정성] df가 비어있지 않을 때만 마지막 데이터 접근
+                if has_fundamental_data and not df.empty:
+                    last_data = df.iloc[-1]
+                else:
+                    # df가 비어있으면, 빈 Series를 만들어 오류 방지
+                    last_data = pd.Series(dtype='float64')
                 
                 col1, col2, col3, col4 = st.columns(4)
                 with col1:
@@ -284,39 +319,13 @@ if st.sidebar.button("데이터 불러오기"):
             
             # 이동평균선 해석
             st.markdown("""
-            - **하락 추세 신호**: 최근 종가가 5일 MA와 20일 MA 아래라면 주가가 하락 추세이므로 **매도하는 것을 추천**합니다.
-            - **상승 추세 신호**: 최근 종가가 5일 MA와 20일 MA 위라면 주가가 상승 추세이므로 **매수하는 것을 추천**합니다.
+            - **하락 추세 신호**: 5일 MA선이 20일 MA선을 아래로 돌파하였다면 주가가 하락 추세이므로 **매도 후보로 참고할 수 있습니다**.
+            - **상승 추세 신호**: 종가가 20일 MA 위에 있고 5일 MA선이 20일 MA선을 위로 돌파하였다면 주가가 강한 상승 추세이므로 **매수 후보로 참고할 수 있습니다**.
             """)
             
             if has_fundamental_data:
-                # 3-2. 5년 데이터 조회 (PER/PBR 밴드 차트용)
-                five_years_ago = end_date_input - timedelta(days=365*5)
-                five_years_start = five_years_ago.strftime("%Y%m%d")
-                
+                df_5y = pd.DataFrame() # df_5y가 정의되지 않는 경우를 방지하기 위해 초기화
                 try:
-                    df_price_5y = stock.get_market_ohlcv(five_years_start, end_date, ticker) # OHLCV는 pykrx 유지
-                    df_fund_5y = None
-                    
-                    if fund_csv_file is not None:
-                        # seek(0)를 통해 파일 포인터를 처음으로 되돌려 다시 읽을 수 있도록 함
-                        fund_csv_file.seek(0)
-                        df_fund_5y = pd.read_csv(fund_csv_file, index_col=0, parse_dates=True, encoding='cp949')
-                        df_fund_5y = df_fund_5y.sort_index()
-                        df_fund_5y = df_fund_5y.loc[pd.to_datetime(five_years_start):pd.to_datetime(end_date)]
-                    else: # 파일이 업로드되지 않은 경우 pykrx로 조회
-                        try:
-                            df_fund_5y = stock.get_market_fundamental(five_years_start, end_date, ticker)
-                            # pykrx로 가져온 데이터는 컬럼명을 변경해야 함 (향후 사용 대비)
-                            if df_fund_5y is not None and not df_fund_5y.empty:
-                                df_fund_5y = df_fund_5y.rename(columns={'DIV': '배당수익률', 'DPS': '주당배당금'})
-                        except Exception as e:
-                            st.warning(f"pykrx로 5년치 펀더멘탈 데이터 조회 중 오류 발생: {e}")
-
-                    if df_fund_5y is not None and not df_fund_5y.empty:
-                        # EPS가 0인 경우 결측치(NaN)로 처리
-                        if 'EPS' in df_fund_5y.columns:
-                            df_fund_5y['EPS'].replace(0, np.nan, inplace=True)
-                    
                     if df_fund_5y is None or df_fund_5y.empty:
                         st.warning("5년치 펀더멘탈 데이터가 없어 밴드 차트를 생성할 수 없습니다.")
                     else:
@@ -343,13 +352,15 @@ if st.sidebar.button("데이터 불러오기"):
                                 st.markdown("## 💰 밸류에이션 밴드 차트")
                                 st.markdown("""
                         모든 주식에 같은 지표를 적용하기보다 산업 특성에 맞는 밴드를 활용하는 것이 효과적입니다.
-                        
+
                         • **PBR(주가순자산비율) 밴드**: 은행, 증권, 제조업 등 자산 규모가 중요한 산업에 유용하며, 특히 주가의 바닥 여부를 판단할 때 안전한 지표로 활용됩니다.
-                        
+
                         • **PER(주가수익비율) 밴드**: 꾸준한 이익을 내는 소비재나 플랫폼 기업에 적합하며, 주식의 추가 상승 여력을 확인하고자 할 때 유리합니다.
-                        
-                        아래 차트는 주가 저평가 구간에는 분홍색 영역 표시가 됩니다. 주가가 저평가 구간에 있다면 해당 종목의 향후 이익 모멘텀을 확인하여 매수하기를 추천합니다.
-                                """)
+
+                        **아래 차트는 주가 저평가 구간에는 분홍색 영역 표시가 됩니다.**
+
+                        <strong style="color:red;">최근 20일 안에 주가가 저평가 구간에 있었고 이동평균선 차트에서 상승 신호 나타났다면 좀 더 유의미한 매수 신호로 참고할 수 있습니다. 해당 종목의 향후 이익 모멘텀을 확인하고 업종의 특성 등을 고려해 판단해 주세요.</strong>
+                        """, unsafe_allow_html=True)
                                 
                                 # ============ PER 밴드 차트 (PER, EPS 컬럼이 있고, 데이터가 충분한 경우) ============
                                 if 'PER' in df_5y.columns and 'EPS' in df_5y.columns and len(df_5y.dropna(subset=['PER', 'EPS'])) >= 20:
